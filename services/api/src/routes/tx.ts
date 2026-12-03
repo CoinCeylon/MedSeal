@@ -9,6 +9,7 @@ import { requireRole } from '../auth.js';
 import { ctx, provider } from '../chain.js';
 import { q } from '../db.js';
 import { E } from '../errors.js';
+import { loadRegistry } from '../repo.js';
 
 const H = (n: number) => z.string().regex(new RegExp(`^[0-9a-f]{${n * 2}}$`));
 const WalletIn = z.object({ changeAddress: z.string().startsWith('addr_test1'),
@@ -42,6 +43,7 @@ export async function txRoutes(app: FastifyInstance) {
     const b = z.object({ gtin: z.string(), batchNo: z.string().min(1).max(20).regex(/^[A-Za-z0-9\-\/ ]+$/),
       claimedMfrOrg: H(32), quantity: z.number().int().min(1).max(10_000_000), expiry: z.string().datetime(),
       wallet: WalletIn }).parse(req.body);
+    await loadRegistry();
     if (!isValidGtin14(b.gtin)) throw E.badRequest('GTIN_INVALID', 'GTIN-14 check digit is wrong');
     const expiry = Date.parse(b.expiry);
     if (expiry <= Date.now()) throw E.badRequest('EXPIRY_PAST', 'Expiry must be in the future');
@@ -59,6 +61,7 @@ export async function txRoutes(app: FastifyInstance) {
   app.post('/v1/tx/append', async (req) => {
     const b = z.object({ assetId: z.string().regex(/^[0-9a-f]{120}$/), entry: EntryIn, wallet: WalletIn }).parse(req.body);
     const me = await requireRole(req, [ROLE_FOR[b.entry.type]]);
+    await loadRegistry();
     if (b.entry.type === 'Distribution') {           // only the importer that minted may add distribution notes
       const [r] = await q(`SELECT importer_vkh FROM batches WHERE asset_id=$1`, [b.assetId]);
       if (r?.importer_vkh !== me.vkh) throw E.forbidden('Only the importing account can add distribution notes');

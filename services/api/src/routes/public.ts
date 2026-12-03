@@ -47,7 +47,7 @@ export async function publicRoutes(app: FastifyInstance) {
     const { batchKey } = z.object({ batchKey: z.string().regex(/^[0-9a-f]{64}$/) }).parse(req.params);
     const [c] = await q(`SELECT report_count, hospital_count, updated_at FROM midnight_counts WHERE batch_key=$1`, [batchKey]);
     const [a] = await q(`SELECT alert_seq, midnight_tx_hash, detected_at FROM midnight_alerts WHERE batch_key=$1`, [batchKey]);
-    return { batchKey, reportCount: c?.report_count ?? 0, hospitalCount: c?.hospital_count ?? 0,
+    return { batchKey, reportCount: c?.report_count ?? 0, hospitalCount: c?.hospital_count ?? 0, source: 'server-reported',
       alert: a ? { alertSeq: a.alert_seq, midnightTxHash: a.midnight_tx_hash, detectedAt: a.detected_at.toISOString() } : null };
   });
 

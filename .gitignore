@@ -11,6 +11,7 @@ secrets/
 .venv/
 __pycache__/
 apps/web/dist/
+apps/web/dev-dist/
 contracts/midnight/managed/
 contracts/cardano/build/
 packages/sdk-midnight/logs/

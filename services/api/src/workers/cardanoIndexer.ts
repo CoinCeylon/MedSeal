@@ -29,6 +29,7 @@ export async function syncRegistry() {
         [s.vkh, s.vk, s.role, s.orgId, iso(s.activeFrom), iso(s.revokedAt), s.revokedReason, d.nonce]);
     await c.query(`INSERT INTO chain_cursor(source,last_slot,last_tx_hash) VALUES ('cardano_registry',$1,$2)
       ON CONFLICT (source) DO UPDATE SET last_slot=$1, last_tx_hash=$2, updated_at=now()`, [info.slot, u.input.txHash]);
+    await c.query(`UPDATE governance_proposals SET status='confirmed' WHERE status='submitted' AND tx_hash=$1`, [u.input.txHash]);
   });
   return true;   // registry changed => every colour may change (revocations, A1)
 }

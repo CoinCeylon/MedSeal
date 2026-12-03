@@ -64,11 +64,12 @@ export async function unitRoutes(app: FastifyInstance) {
       dispensedOk = !!u && scratchCommitOf(b.serial, b.dispensed.scratchCode) === u.scratch_commit;
     }
     await q(`INSERT INTO unit_scans(batch_key, serial_hash, scan_count, districts, first_hour, last_hour, dispensed_at)
-      VALUES ($1,$2,1,$3,date_trunc('hour',now()),date_trunc('hour',now()), CASE WHEN $4 THEN now() END)
+      VALUES ($1,$2,1,coalesce($3::text[], '{}'),date_trunc('hour',now()),date_trunc('hour',now()), CASE WHEN $4 THEN now() END)
       ON CONFLICT (batch_key, serial_hash) DO UPDATE SET scan_count=unit_scans.scan_count+1,
-        districts=(SELECT array_agg(DISTINCT d) FROM unnest(unit_scans.districts || $3) d),
+        districts=CASE WHEN $3::text[] IS NULL THEN unit_scans.districts
+          ELSE (SELECT coalesce(array_agg(DISTINCT d), unit_scans.districts) FROM unnest(unit_scans.districts || $3::text[]) d) END,
         last_hour=date_trunc('hour',now()), dispensed_at=coalesce(unit_scans.dispensed_at, CASE WHEN $4 THEN now() END)`,
-      [b.batchKey, sh, b.districtCode ? [b.districtCode] : [], dispensedOk === true]);
+      [b.batchKey, sh, b.districtCode ? [b.districtCode] : null, dispensedOk === true]);
     const districts = [...new Set([...(prior?.districts ?? []), ...(b.districtCode ? [b.districtCode] : [])])];
     const warnings: string[] = [];
     if (prior?.dispensed_at) warnings.push('ALREADY_DISPENSED');

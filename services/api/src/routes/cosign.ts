@@ -16,6 +16,8 @@ import { E } from '../errors.js';
 import { mergeWitnesses } from '../witness.js';
 
 const H = (n: number) => z.string().regex(new RegExp(`^[0-9a-f]{${n * 2}}$`));
+export const COSIGN_EXPIRY = '9 minutes';
+export const COSIGN_NOTE = 'Both regulators must check and sign within the tx validity window (10 minutes).';
 
 export async function cosignRoutes(app: FastifyInstance) {
   app.post('/v1/cosign', async (req) => {
@@ -36,10 +38,9 @@ export async function cosignRoutes(app: FastifyInstance) {
       getChangeAddress: async () => b.wallet.changeAddress, signTx: async () => '', submitTx: async () => '' };
     const r = await buildAppend(ctx, w, b.assetId.slice(56), entry, [b.coSigner]);
     const [row] = await q(`INSERT INTO cosign_requests(asset_id, entry, unsigned_tx, required_signers, created_by, expires_at)
-      VALUES ($1,$2,$3,$4,$5, now() + interval '9 minutes') RETURNING id`,
-      [b.assetId, JSON.stringify(entry), r.unsigned, [me.vkh, b.coSigner], me.vkh]);
-    return { id: Number(row.id), unsignedTx: r.unsigned, requiredSigners: [me.vkh, b.coSigner],
-      note: 'Both regulators must check and sign within the tx validity window (10 minutes).' };
+      VALUES ($1,$2,$3,$4,$5, now() + $6::interval) RETURNING id`,
+      [b.assetId, JSON.stringify(entry), r.unsigned, [me.vkh, b.coSigner], me.vkh, COSIGN_EXPIRY]);
+    return { id: Number(row.id), unsignedTx: r.unsigned, requiredSigners: [me.vkh, b.coSigner], note: COSIGN_NOTE };
   });
 
   app.get('/v1/cosign', async (req) => {

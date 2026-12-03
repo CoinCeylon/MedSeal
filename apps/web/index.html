@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>MedSeal LK</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script>
+      globalThis.global = globalThis;
+      globalThis.process = globalThis.process || { env: {}, browser: true, version: '0.0.0', nextTick: (fn) => queueMicrotask(fn) };
+    </script>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

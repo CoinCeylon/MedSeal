@@ -16,20 +16,30 @@ export async function batchView(row: any) {
      FROM batch_entries e LEFT JOIN signers s ON s.vkh = e.signer_vkh WHERE e.batch_id=$1 ORDER BY e.entry_index`, [row.id]);
   const [mc] = await q(`SELECT report_count, hospital_count FROM midnight_counts WHERE batch_key=$1`, [row.batch_key]);
   const [dup] = await q(`SELECT record_count FROM batch_duplicates WHERE batch_key=$1`, [row.batch_key]);
+  const duplicateCount = Number(dup?.record_count ?? 1);
+  const conflict = duplicateCount > 1;
+  const conflicts = conflict
+    ? await q(`SELECT mint_tx_hash FROM batches WHERE batch_key=$1 ORDER BY id`, [row.batch_key])
+    : [];
   const [org] = await q(`SELECT display_name, canonical_id FROM organisations WHERE org_id=$1`, [row.claimed_mfr_org]);
   const [prod] = await q(`SELECT generic_name, brand_name, strength, dosage_form FROM products WHERE gtin=$1`, [row.gtin]);
   const [reg] = await q(`SELECT tx_hash, output_index, datum_hash, nonce FROM registry_versions ORDER BY nonce DESC LIMIT 1`);
+  // A second on-chain record for the same batch key is RED R0 even before the indexer recolours the row.
   // Fail-safe: if reconciliation found that this row disagrees with the chain, never serve GREEN from it.
-  const hold = row.integrity_status === 'mismatch' && row.colour === 'GREEN';
+  const hold = !conflict && row.integrity_status === 'mismatch' && row.colour === 'GREEN';
+  const stored = Array.isArray(row.colour_reasons) ? row.colour_reasons : [];
   return {
     assetId: row.asset_id, policyId: row.policy_id, batchKey: row.batch_key,
     gtin: row.gtin, batchNo: row.batch_no, product: prod ?? null,
     claimedMfrOrg: row.claimed_mfr_org, claimedMfrName: org?.display_name ?? null,
     quantity: row.quantity, expiry: row.expiry.toISOString(), importerVkh: row.importer_vkh,
-    colour: hold ? 'GREY' : row.colour, rule: hold ? 'U' : row.colour_rule,
+    colour: hold ? 'GREY' : conflict ? 'RED' : row.colour,
+    rule: hold ? 'U' : conflict ? 'R0' : row.colour_rule,
     reasons: hold ? [{ rule: 'U', colour: 'GREY', code: 'INTEGRITY_HOLD', message: 'Server data is being re-checked against the blockchain' }]
-      : row.colour_reasons, missing: row.missing_checks,
-    aiRisk: row.ai_risk, duplicateCount: Number(dup?.record_count ?? 1),
+      : conflict ? [{ rule: 'R0', colour: 'RED', code: 'CONFLICTING_RECORDS', message: 'Conflicting records: do not use' },
+        ...stored.filter((r: { rule?: string }) => r.rule !== 'R0')] : stored,
+    missing: row.missing_checks,
+    aiRisk: row.ai_risk, duplicateCount, conflictingRecords: conflicts.map((r) => r.mint_tx_hash),
     // Midnight counts are SERVER-REPORTED (mirrored by our watcher); the alert itself is proven by the
     // on-chain Alert entry (2-of-3 relayer signatures checked by the validator).
     midnight: { reportCount: mc?.report_count ?? 0, hospitalCount: mc?.hospital_count ?? 0, source: 'server-reported' },
@@ -60,14 +70,19 @@ export async function batchRoutes(app: FastifyInstance) {
     const p = z.object({ colour: z.enum(['GREEN', 'AMBER', 'RED', 'GREY']).optional(), gtin: z.string().regex(/^\d{14}$/).optional(),
       mfrOrg: z.string().regex(/^[0-9a-f]{64}$/).optional(), missing: z.string().optional(),
       limit: z.coerce.number().int().min(1).max(200).default(50), cursor: z.coerce.number().int().optional() }).parse(req.query);
-    const rows = await q(`SELECT id, asset_id, gtin, batch_no, colour, colour_rule, missing_checks, expiry, ai_risk, updated_at, integrity_status
-      FROM batches WHERE ($1::colour IS NULL OR colour=$1) AND ($2::text IS NULL OR gtin=$2)
-        AND ($3::text IS NULL OR claimed_mfr_org=$3) AND ($4::text IS NULL OR $4 = ANY(missing_checks))
-        AND ($5::bigint IS NULL OR id < $5) ORDER BY id DESC LIMIT $6`,
+    const rows = await q(`SELECT b.id, b.asset_id, b.gtin, b.batch_no, b.colour, b.colour_rule, b.missing_checks, b.expiry, b.ai_risk,
+        b.updated_at, b.integrity_status, d.record_count
+      FROM batches b JOIN batch_duplicates d ON d.batch_key = b.batch_key
+      WHERE ($1::colour IS NULL OR b.colour=$1) AND ($2::text IS NULL OR b.gtin=$2)
+        AND ($3::text IS NULL OR b.claimed_mfr_org=$3) AND ($4::text IS NULL OR $4 = ANY(b.missing_checks))
+        AND ($5::bigint IS NULL OR b.id < $5) ORDER BY b.id DESC LIMIT $6`,
       [p.colour ?? null, p.gtin ?? null, p.mfrOrg ?? null, p.missing ?? null, p.cursor ?? null, p.limit]);
-    const hold = (r: any) => r.integrity_status === 'mismatch' && r.colour === 'GREEN';
-    return { items: rows.map((r) => ({ assetId: r.asset_id, gtin: r.gtin, batchNo: r.batch_no, colour: hold(r) ? 'GREY' : r.colour,
-      rule: hold(r) ? 'U' : r.colour_rule, missing: r.missing_checks, expiry: r.expiry.toISOString(), aiRisk: r.ai_risk,
+    const conflict = (r: any) => Number(r.record_count) > 1;
+    const hold = (r: any) => !conflict(r) && r.integrity_status === 'mismatch' && r.colour === 'GREEN';
+    return { items: rows.map((r) => ({ assetId: r.asset_id, gtin: r.gtin, batchNo: r.batch_no,
+      colour: conflict(r) ? 'RED' : hold(r) ? 'GREY' : r.colour,
+      rule: conflict(r) ? 'R0' : hold(r) ? 'U' : r.colour_rule,
+      missing: r.missing_checks, expiry: r.expiry.toISOString(), aiRisk: r.ai_risk,
       integrity: r.integrity_status })),
       nextCursor: rows.length === p.limit ? rows.at(-1)!.id : null };
   });
@@ -84,7 +99,6 @@ export async function batchRoutes(app: FastifyInstance) {
     const { assetId } = z.object({ assetId: z.string().regex(ASSET) }).parse(req.params);
     const rows = await q(`SELECT * FROM batches WHERE asset_id=$1 ORDER BY id`, [assetId]);
     if (rows.length === 0) throw E.notFound('BATCH_NOT_FOUND', 'No MedSeal record for this code');
-    const view = await batchView(rows[0]);
-    return rows.length > 1 ? { ...view, colour: 'RED', rule: 'R0', conflictingRecords: rows.map((r) => r.mint_tx_hash) } : view;
+    return batchView(rows[0]);
   });
 }

@@ -35,11 +35,17 @@ const Action = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('UpdateConfig'), relayerThreshold: z.number().int().min(1), midnightContract: z.string().regex(/^[0-9a-f]{64}$/) }),
 ]);
 
+async function expireProposals() {
+  await q(`UPDATE governance_proposals SET status='expired' WHERE status='collecting' AND expires_at <= now()`);
+}
+
 export async function governanceRoutes(app: FastifyInstance) {
-  app.get('/v1/governance/proposals', async () =>
-    ({ items: await q(`SELECT p.id, p.action, p.base_nonce, p.status, p.required_signers, p.created_at, p.expires_at, p.tx_hash,
+  app.get('/v1/governance/proposals', async () => {
+    await expireProposals();
+    return { items: await q(`SELECT p.id, p.action, p.base_nonce, p.status, p.required_signers, p.created_at, p.expires_at, p.tx_hash,
        array_remove(array_agg(w.governor_vkh), NULL) AS signed_by FROM governance_proposals p
-       LEFT JOIN governance_witnesses w ON w.proposal_id=p.id GROUP BY p.id ORDER BY p.id DESC`) }));
+       LEFT JOIN governance_witnesses w ON w.proposal_id=p.id GROUP BY p.id ORDER BY p.id DESC`) };
+  });
 
   app.post('/v1/governance/proposals', async (req) => {
     const me = await requireGovernor(req);
@@ -60,6 +66,7 @@ export async function governanceRoutes(app: FastifyInstance) {
     const me = await requireGovernor(req);
     const { id } = z.object({ id: z.coerce.number().int() }).parse(req.params);
     const { witnessCbor } = z.object({ witnessCbor: z.string().regex(/^[0-9a-f]+$/) }).parse(req.body);
+    await expireProposals();
     const [p] = await q(`SELECT * FROM governance_proposals WHERE id=$1 AND status='collecting' AND expires_at > now()`, [id]);
     if (!p) throw E.conflict('PROPOSAL_CLOSED', 'Proposal expired, submitted or unknown');
     if (!p.required_signers.includes(me)) throw E.forbidden('You are not a required signer of this proposal');

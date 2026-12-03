@@ -8,7 +8,7 @@
     "start": "tsx src/server.ts",
     "migrate": "dbmate --migrations-dir db/migrations up",
     "typecheck": "tsc --noEmit -p .",
-    "test": "tsx --test src/api34.test.ts src/api36.test.ts"
+    "test": "tsx --test src/api34.test.ts src/api36.test.ts src/log.test.ts"
   },
   "dependencies": {
     "@fastify/rate-limit": "^11.3.0",

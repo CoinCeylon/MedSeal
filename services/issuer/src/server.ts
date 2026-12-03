@@ -10,7 +10,7 @@ import { pathToFileURL } from 'node:url';
 import rateLimit from '@fastify/rate-limit';
 import Fastify, { type FastifyInstance, type FastifyRequest } from 'fastify';
 import pg from 'pg';
-import pino from 'pino';
+import pino, { type DestinationStream } from 'pino';
 import { z, ZodError } from 'zod';
 import { enrolLeaf, nodeProviders, preprodEnv, registerHospital } from '../../../packages/sdk-midnight/src/node.js';
 
@@ -37,6 +37,25 @@ export interface IssuerDeps {
   registerOnChain: (commitment: string) => Promise<{ txHash: string; blockHeight: bigint | number }>;
   enrolOnChain: (leaf: string) => Promise<{ txHash: string; blockHeight: bigint | number }>;
   env: IssuerEnv;
+}
+
+const SECRET_LOG = /seed|mnemonic|password|\bhsk\b|\bcsk\b|licen[cs]e/i;
+
+/** Wallet libraries print the registrar seed inside the log message. Drop those lines. */
+export function issuerLogger(dest?: DestinationStream) {
+  const options = {
+    hooks: {
+      logMethod(this: unknown, args: unknown[], method: (...a: unknown[]) => void) {
+        const text = args.map((a) => {
+          if (typeof a === 'string') return a;
+          try { return JSON.stringify(a); } catch { return ''; }
+        }).join(' ');
+        if (SECRET_LOG.test(text)) method.call(this, 'redacted');
+        else method.apply(this, args);
+      },
+    },
+  };
+  return dest ? pino(options, dest) : pino(options);
 }
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -129,7 +148,7 @@ if (startedDirectly) {
   const env = envSchema.parse(process.env);
   const db = new pg.Pool({ connectionString: env.ISSUER_DATABASE_URL });
   let providers: Awaited<ReturnType<typeof nodeProviders>>['providers'] | null = null;
-  const midnight = async () => providers ??= (await nodeProviders(pino(), preprodEnv(env.PROOF_SERVER_URL),
+  const midnight = async () => providers ??= (await nodeProviders(issuerLogger(), preprodEnv(env.PROOF_SERVER_URL),
     env.REGISTRAR_WALLET_SEED, env.ZK_PATH, env.PRIVATE_STORE_PASSWORD)).providers;
   const app = await buildIssuer({
     db, env,

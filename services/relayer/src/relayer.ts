@@ -2,46 +2,108 @@
 // MedSeal relayer. Run by 3 INDEPENDENT organisations (e.g. university, professional body, NGO),
 // each with its own Ed25519 key registered on-chain as role Relayer. Signs an alert only after
 // deriving it ITSELF from the Midnight public state: it never trusts the API's job content.
+import { pathToFileURL } from 'node:url';
 import { ed25519 } from '@noble/curves/ed25519';
 import { z } from 'zod';
-import { watchContract } from '../../../packages/sdk-midnight/src/watch.js';
 import { alertPayloadHex, type AlertMsg } from '../../../packages/shared/src/index.js';
 
-const env = z.object({
+export const envSchema = z.object({
   RELAYER_SK: z.string().regex(/^[0-9a-f]{64}$/),          // keep in a secret store; NEVER commit
   API_URL: z.string().url(),
   MIDNIGHT_INDEXER_WS_URL: z.string().startsWith('wss://'),
   MIDNIGHT_CONTRACT_ADDRESS: z.string().regex(/^[0-9a-f]{64}$/),
   MIDNIGHT_DEPLOY_HEIGHT: z.coerce.number().int().min(0),
-  NETWORK_TAG: z.string().default('medseal:preprod:v1'),
-}).parse(process.env);
+  NETWORK_TAG: z.string().default('medseal:preprod:v1'),   // must equal the API's NETWORK_TAG
+});
 
-const sk = Buffer.from(env.RELAYER_SK, 'hex');
-const vk = Buffer.from(ed25519.getPublicKey(sk)).toString('hex');
-const pending: { msg: AlertMsg; payloadHex: string; sig: string }[] = [];
-console.log(`relayer vk=${vk} (must be an active Relayer in the registry)`);
+export interface LocalAlert {
+  msg: AlertMsg;
+  payloadHex: string;
+  sig: string;
+}
 
-async function deliver() {
+/** Fields API-29 returns. `msg` is present and is not used for the signature. */
+export interface RelayJob {
+  id: number;
+  batchKey: string;
+  alertSeq: number;
+  msg: unknown;
+  payloadHex: string;
+  status: string;
+}
+
+export type SignDecision =
+  | { action: 'wait' }
+  | { action: 'ignore' }
+  | { action: 'refuse'; code: 'PAYLOAD_MISMATCH' }
+  | { action: 'sign'; body: { vk: string; sig: string; payloadHex: string } };
+
+const OPEN = new Set(['pending', 'signing']);
+
+/** Payload and signature from a Midnight alert. The API's payloadHex is not an input. */
+export function signAlert(
+  networkTag: string,
+  midnightContract: string,
+  alert: { batchKey: string; hospitalCount: number; alertSeq: number },
+  midnightTxRef: string,
+  sk: Uint8Array,
+): LocalAlert {
+  const msg: AlertMsg = {
+    networkTag, midnightContract, batchKey: alert.batchKey,
+    hospitalCount: alert.hospitalCount, alertSeq: alert.alertSeq, midnightTxRef,
+  };
+  const payloadHex = alertPayloadHex(msg);
+  const sig = Buffer.from(ed25519.sign(Buffer.from(payloadHex, 'hex'), sk)).toString('hex');
+  return { msg, payloadHex, sig };
+}
+
+/**
+ * Compare the API job with the payload this relayer already computed.
+ * A different payloadHex is refused. The posted hex is always the local one.
+ */
+export function decideSignature(job: RelayJob | undefined, local: LocalAlert, vk: string): SignDecision {
+  if (!job) return { action: 'wait' };
+  if (!OPEN.has(job.status)) return { action: 'ignore' };
+  if (job.payloadHex !== local.payloadHex) return { action: 'refuse', code: 'PAYLOAD_MISMATCH' };
+  return { action: 'sign', body: { vk, sig: local.sig, payloadHex: local.payloadHex } };
+}
+
+export async function deliverOnce(pending: LocalAlert[], vk: string, apiUrl: string, f: typeof fetch = fetch) {
+  const r = await f(`${apiUrl}/v1/relay/jobs`);
+  const { items } = (await r.json()) as { items: RelayJob[] };
   for (const p of [...pending]) {
-    const r = await fetch(`${env.API_URL}/v1/relay/jobs`);
-    const { items } = (await r.json()) as { items: { id: number; batchKey: string; alertSeq: number; payloadHex: string }[] };
     const job = items.find((j) => j.batchKey === p.msg.batchKey && j.alertSeq === p.msg.alertSeq);
-    if (!job) continue;                                      // API has not seen it yet: retry next round
-    if (job.payloadHex !== p.payloadHex) { console.error('PAYLOAD MISMATCH - refusing, alert operators', job, p); continue; }
-    const res = await fetch(`${env.API_URL}/v1/relay/jobs/${job.id}/signatures`, { method: 'POST',
-      headers: { 'content-type': 'application/json' }, body: JSON.stringify({ vk, sig: p.sig, payloadHex: p.payloadHex }) });
+    const decision = decideSignature(job, p, vk);
+    if (decision.action === 'wait') continue;
+    if (decision.action === 'refuse') {
+      console.error('PAYLOAD_MISMATCH', { id: job?.id, jobPayload: job?.payloadHex, recomputed: p.payloadHex });
+      continue;
+    }
+    if (decision.action === 'ignore') {
+      pending.splice(pending.indexOf(p), 1);
+      continue;
+    }
+    const res = await f(`${apiUrl}/v1/relay/jobs/${job!.id}/signatures`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(decision.body),
+    });
     if (res.ok || res.status === 409) pending.splice(pending.indexOf(p), 1);
-    console.log(`job ${job.id}: ${res.status} ${await res.text()}`);
+    console.log(`job ${job!.id}: ${res.status} ${await res.text()}`);
   }
 }
 
-watchContract(env.MIDNIGHT_INDEXER_WS_URL, env.MIDNIGHT_CONTRACT_ADDRESS, env.MIDNIGHT_DEPLOY_HEIGHT, new Set(), (ev) => {
-  for (const a of ev.newAlerts) {
-    const msg: AlertMsg = { networkTag: env.NETWORK_TAG, midnightContract: env.MIDNIGHT_CONTRACT_ADDRESS, batchKey: a.batchKey,
-      hospitalCount: a.hospitalCount, alertSeq: a.alertSeq, midnightTxRef: ev.txHash };
-    const payloadHex = alertPayloadHex(msg);
-    pending.push({ msg, payloadHex, sig: Buffer.from(ed25519.sign(Buffer.from(payloadHex, 'hex'), sk)).toString('hex') });
-  }
-}, (e) => { console.error(e); process.exit(1); });          // let Docker restart us; replay is idempotent
+async function startRelayer() {
+  const env = envSchema.parse(process.env);
+  const sk = Buffer.from(env.RELAYER_SK, 'hex');
+  const vk = Buffer.from(ed25519.getPublicKey(sk)).toString('hex');
+  const pending: LocalAlert[] = [];
+  console.log(`relayer vk=${vk} (must be an active Relayer in the registry)`);
+  const { watchContract } = await import('../../../packages/sdk-midnight/src/watch.js');
+  watchContract(env.MIDNIGHT_INDEXER_WS_URL, env.MIDNIGHT_CONTRACT_ADDRESS, env.MIDNIGHT_DEPLOY_HEIGHT, new Set(), (ev) => {
+    for (const a of ev.newAlerts)
+      pending.push(signAlert(env.NETWORK_TAG, env.MIDNIGHT_CONTRACT_ADDRESS, a, ev.txHash, sk));
+  }, (e) => { console.error(e); process.exit(1); });          // let Docker restart us; replay is idempotent
+  setInterval(() => void deliverOnce(pending, vk, env.API_URL).catch(console.error), 15_000);
+}
 
-setInterval(() => void deliver().catch(console.error), 15_000);
+const startedDirectly = process.argv[1] !== undefined && pathToFileURL(process.argv[1]).href === import.meta.url;
+if (startedDirectly) void startRelayer();
