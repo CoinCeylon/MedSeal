@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0
+title = "MedSeal"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Public Cardano test vector. The field name batchKey makes the hash look like a generic API key."
+regexes = ['''4716ff43ea57a3e40cd611d970bbcc483fbd1f4f9f781078b213306bb640f25a''']
