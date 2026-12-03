@@ -1,0 +1,8 @@
+{
+  "governors": [],
+  "threshold": 2,
+  "signers": [],
+  "relayerThreshold": 2,
+  "midnightContract": "REPLACE_WITH_64_HEX_MIDNIGHT_CONTRACT_ADDRESS",
+  "nonce": 0
+}

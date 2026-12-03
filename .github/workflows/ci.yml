@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: Apache-2.0
+name: ci
+on: [push, pull_request]
+permissions: { contents: read }
+jobs:
+  secrets:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: gitleaks/gitleaks-action@v2
+        env: { GITHUB_TOKEN: "${{ secrets.GITHUB_TOKEN }}" }
+  aiken:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aiken-lang/setup-aiken@v1
+        with: { version: v1.1.24 }
+      - run: aiken fmt --check && aiken check && aiken build
+        working-directory: contracts/cardano
+  compact:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - name: install compact toolchain 0.36.1
+        run: |
+          curl --proto '=https' --tlsv1.2 -LsSf https://github.com/midnightntwrk/compact/releases/latest/download/compact-installer.sh | sh
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
+      - run: compact update 0.36.1 && compact compile --version
+      - run: npm ci && npm run compile && npm test
+        working-directory: contracts/midnight
+  typescript:
+    runs-on: ubuntu-24.04
+    needs: [aiken, compact]
+    services:
+      postgres:
+        image: postgres:17
+        env: { POSTGRES_PASSWORD: pgtest, POSTGRES_DB: mstest }
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - uses: aiken-lang/setup-aiken@v1
+        with: { version: v1.1.24 }
+      - run: cd contracts/cardano && aiken build          # plutus.json for sdk-cardano + api
+      - run: for d in packages/shared packages/sdk-cardano services/api services/snapshot-signer apps/web; do (cd $d && npm ci); done
+      - run: cd packages/shared && npx tsc --noEmit -p . && npx vitest run
+      - run: cd packages/sdk-cardano && npx tsc --noEmit -p . && npx vitest run
+      - run: cd services/snapshot-signer && npx tsc --noEmit -p . && npx vitest run
+      - run: cd apps/web && npx tsc --noEmit -p . && npx vitest run
+      - name: migrations up/down/up + API integration tests
+        env: { DATABASE_URL: "postgres://postgres:pgtest@localhost:5432/mstest?sslmode=disable" }
+        run: |
+          curl -fsSL -o /usr/local/bin/dbmate https://github.com/amacneil/dbmate/releases/download/v2.38.2/dbmate-linux-amd64 && chmod +x /usr/local/bin/dbmate
+          cd services/api && dbmate --no-dump-schema up && dbmate --no-dump-schema rollback && dbmate --no-dump-schema rollback && dbmate --no-dump-schema rollback && dbmate --no-dump-schema up
+          npx tsc --noEmit -p . && npx vitest run
+  # Supply chain: the web bundle must be bit-for-bit reproducible, so anyone can rebuild it from this
+  # commit and compare with what the server ships (sha256 of dist/ is published with each release).
+  reproducible-web:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - name: build twice in clean trees and compare
+        env: { SOURCE_DATE_EPOCH: "1764547200", TZ: UTC, LC_ALL: C }
+        run: |
+          if [ ! -f apps/web/index.html ]; then echo "UI scaffold not in repo yet (guide 10.x): nothing to compare"; exit 0; fi
+          for i in 1 2; do
+            rm -rf /tmp/b$i && git worktree add /tmp/b$i HEAD
+            for d in packages/shared packages/sdk-cardano apps/web; do (cd /tmp/b$i/$d && npm ci --ignore-scripts); done
+            (cd /tmp/b$i/apps/web && npx vite build)
+            (cd /tmp/b$i/apps/web/dist && find . -type f -print0 | sort -z | xargs -0 sha256sum) > /tmp/sums$i
+          done
+          diff /tmp/sums1 /tmp/sums2
+          sha256sum /tmp/sums1
+  python:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install -r requirements.txt && python evaluate.py
+        working-directory: services/ai

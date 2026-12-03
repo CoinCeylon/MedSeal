@@ -1,0 +1,138 @@
+// MedSeal LK - anonymous clinician safety reports (Midnight)
+// SPDX-License-Identifier: Apache-2.0
+// Toolchain: Compact 0.36.1 (language 0.28.0), ledger 9.
+
+pragma language_version 0.28;
+
+import CompactStandardLibrary;
+
+// ---------- Public ledger state ----------
+export sealed ledger registrarPk: Bytes<32>;     // H("medseal:pk", registrarSecret)
+export sealed ledger threshold: Uint<8>;          // distinct hospitals needed (3)
+export ledger credentials: HistoricMerkleTree<16, Bytes<32>>; // leaf = H(pk(csk), hsk)
+export ledger hospitals: HistoricMerkleTree<10, Bytes<32>>;   // H("medseal:hosp", hsk): registered hospitals
+export ledger hospitalsRegistered: Counter;
+export ledger enrolled: Counter;                  // number of credentials issued
+export ledger clinicianNullifiers: Set<Bytes<32>>;// H("medseal:cnul", batchKey, csk)
+export ledger hospitalNullifiers: Set<Bytes<32>>; // H("medseal:hnul", batchKey, hsk)
+export ledger reportCount: Map<Bytes<32>, Counter>;   // batchKey -> reports
+export ledger hospitalCount: Map<Bytes<32>, Counter>; // batchKey -> distinct hospitals
+export ledger categoryCount: Map<Bytes<32>, Counter>; // H(batchKey, category) -> reports
+export ledger alerts: Map<Bytes<32>, Uint<64>>;       // batchKey -> alertSeq
+export ledger alertSeqCounter: Counter;               // global alert sequence
+
+// ---------- Private inputs (supplied by the local TypeScript witnesses) ----------
+witness registrarSecret(): Bytes<32>;
+witness clinicianSecret(): Bytes<32>;
+witness hospitalSecret(): Bytes<32>;
+witness credentialPath(leaf: Bytes<32>): MerkleTreePath<16, Bytes<32>>;
+witness hospitalPath(commitment: Bytes<32>): MerkleTreePath<10, Bytes<32>>;
+
+constructor(pk: Bytes<32>, t: Uint<8>) {
+  assert(t > 0, "threshold must be > 0");
+  registrarPk = disclose(pk);
+  threshold = disclose(t);
+}
+
+// ---------- Pure helpers (also callable from TypeScript as pureCircuits) ----------
+export pure circuit pkOf(sk: Bytes<32>): Bytes<32> {
+  return persistentHash<Vector<2, Bytes<32>>>([pad(32, "medseal:pk"), sk]);
+}
+
+export pure circuit leafOf(cpk: Bytes<32>, hsk: Bytes<32>): Bytes<32> {
+  return persistentHash<Vector<3, Bytes<32>>>([pad(32, "medseal:leaf"), cpk, hsk]);
+}
+
+// Hospital commitment. The HOSPITAL generates hsk and sends only this commitment to the
+// registrar, so the registrar can never compute hospital nullifiers (closes privacy gap I2).
+export pure circuit hospitalCommitment(hsk: Bytes<32>): Bytes<32> {
+  return persistentHash<Vector<2, Bytes<32>>>([pad(32, "medseal:hosp"), hsk]);
+}
+
+export pure circuit clinicianNullifier(batchKey: Bytes<32>, csk: Bytes<32>): Bytes<32> {
+  return persistentHash<Vector<3, Bytes<32>>>([pad(32, "medseal:cnul"), batchKey, csk]);
+}
+
+export pure circuit hospitalNullifier(batchKey: Bytes<32>, hsk: Bytes<32>): Bytes<32> {
+  return persistentHash<Vector<3, Bytes<32>>>([pad(32, "medseal:hnul"), batchKey, hsk]);
+}
+
+export pure circuit categoryKey(batchKey: Bytes<32>, category: Uint<8>): Bytes<32> {
+  return persistentHash<Vector<3, Bytes<32>>>(
+    [pad(32, "medseal:cat"), batchKey, (category as Field) as Bytes<32>]);
+}
+
+// ---------- Registrar: enrol one clinician credential ----------
+// The registrar checks the licence off-chain (SLMC/SLNC register), then inserts
+// leaf = leafOf(pkOf(csk), hsk). The registrar learns neither csk nor hsk: the leaf
+// is a hash, and the hospital hands hsk to its own staff in person.
+export circuit enrol(leaf: Bytes<32>): [] {
+  assert(pkOf(registrarSecret()) == registrarPk, "not registrar");
+  assert(!credentials.isFull(), "credential tree full");
+  credentials.insert(disclose(leaf));
+  enrolled.increment(1);
+}
+
+// ---------- Registrar: register one vetted hospital (commitment only, never hsk) ----------
+export circuit registerHospital(commitment: Bytes<32>): [] {
+  assert(pkOf(registrarSecret()) == registrarPk, "not registrar");
+  assert(!hospitals.isFull(), "hospital tree full");
+  hospitals.insert(disclose(commitment));
+  hospitalsRegistered.increment(1);
+}
+
+// ---------- Clinician: submit one anonymous report ----------
+// category: 1 anaphylaxis/allergic, 2 no therapeutic effect, 3 visible defect,
+//           4 unexpected death, 5 other serious adverse event
+export circuit submitReport(batchKey: Bytes<32>, category: Uint<8>): [] {
+  assert(category >= 1 && category <= 5, "bad category");
+  const csk = clinicianSecret();
+  const hsk = hospitalSecret();
+  const leaf = leafOf(pkOf(csk), hsk);
+  const path = credentialPath(leaf);
+  assert(path.leaf == leaf, "path not for this credential");
+  assert(credentials.checkRoot(disclose(merkleTreePathRoot<16, Bytes<32>>(path))), "not enrolled");
+
+  // hsk must belong to a registered hospital (ZK membership: WHICH hospital stays hidden).
+  // Without this, a clinician could invent an hsk and count as an extra "hospital" (Sybil).
+  const hc = hospitalCommitment(hsk);
+  const hpath = hospitalPath(hc);
+  assert(hpath.leaf == hc, "hospital path mismatch");
+  assert(hospitals.checkRoot(disclose(merkleTreePathRoot<10, Bytes<32>>(hpath))), "hospital not registered");
+
+  const bk = disclose(batchKey);
+
+  // one report per clinician per batch
+  const cn = disclose(clinicianNullifier(batchKey, csk));
+  assert(!clinicianNullifiers.member(cn), "already reported this batch");
+  clinicianNullifiers.insert(cn);
+
+  if (!reportCount.member(bk)) {
+    reportCount.insertDefault(bk);
+  }
+  reportCount.lookup(bk).increment(1);
+
+  const ck = disclose(categoryKey(batchKey, category));
+  if (!categoryCount.member(ck)) {
+    categoryCount.insertDefault(ck);
+  }
+  categoryCount.lookup(ck).increment(1);
+
+  // each hospital counts once per batch
+  const hn = disclose(hospitalNullifier(batchKey, hsk));
+  if (!hospitalNullifiers.member(hn)) {
+    hospitalNullifiers.insert(hn);
+    if (!hospitalCount.member(bk)) {
+      hospitalCount.insertDefault(bk);
+    }
+    hospitalCount.lookup(bk).increment(1);
+  }
+
+  // threshold reached -> raise the alert once
+  if (hospitalCount.member(bk)) {
+    if (!hospitalCount.lookup(bk).lessThan(threshold) && !alerts.member(bk)) {
+      alertSeqCounter.increment(1);
+      alerts.insert(bk, alertSeqCounter.read());
+    }
+  }
+}

@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+# Generic image for the TypeScript services (api, worker, issuer, relayer). Monorepo-relative imports
+# (packages/*, contracts/*) are copied in; each package keeps its own node_modules.
+FROM node:24-slim
+ARG APP
+WORKDIR /repo
+COPY packages ./packages
+COPY contracts/cardano/plutus.json ./contracts/cardano/plutus.json
+COPY contracts/midnight ./contracts/midnight
+COPY ${APP} ./${APP}
+RUN for d in packages/shared packages/sdk-cardano packages/sdk-midnight ${APP}; do (cd $d && npm ci --omit=dev --ignore-scripts || npm install --omit=dev --ignore-scripts); done \
+ && cd ${APP} && npm install --no-save tsx@4
+WORKDIR /repo/${APP}
+USER node

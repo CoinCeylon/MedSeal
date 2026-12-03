@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: Apache-2.0
+# TLS is automatic for a real domain. PDPA data minimisation: access logs are disabled here, and the app
+# uses the client IP ONLY in memory as a salted, daily-rotating hash for rate limiting (never logged or stored).
+{$MEDSEAL_DOMAIN} {
+	encode zstd gzip
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		Permissions-Policy "camera=(self), geolocation=()"
+		# Everything the app loads is self-hosted (WebLLM weights under /models, tesseract under /ocr), so
+		# script-src is 'self' only (no CDN, no inline script). connect-src lists only the
+		# independent chain providers the browser verifies against, plus the clinician's local proof server.
+		Content-Security-Policy "default-src 'self'; connect-src 'self' https://preprod.koios.rest https://cardano-preprod.blockfrost.io http://localhost:1442 http://localhost:6300; img-src 'self' blob: data:; worker-src 'self' blob:; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+		Cross-Origin-Opener-Policy same-origin
+		X-Frame-Options DENY
+	}
+	handle /v1/* {
+		reverse_proxy api:8080 {
+			header_up X-Forwarded-For {remote_host}
+			header_up -X-Real-IP
+		}
+	}
+	handle /issuer/* {
+		# demo only: in a pilot the issuer lives on the hospital network / VPN, not here
+		reverse_proxy issuer:8090 {
+			header_up X-Forwarded-For {remote_host}
+		}
+	}
+	handle {
+		root * /srv/web
+		try_files {path} /index.html
+		file_server
+	}
+	log {
+		output discard
+	}
+}

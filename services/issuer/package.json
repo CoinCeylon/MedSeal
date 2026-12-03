@@ -1,0 +1,26 @@
+{
+  "name": "@medseal/issuer",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "scripts": {
+    "start": "tsx src/server.ts",
+    "migrate": "dbmate --migrations-dir db/migrations up",
+    "typecheck": "tsc --noEmit -p .",
+    "test": "tsx --test src/api34.test.ts src/api36.test.ts"
+  },
+  "dependencies": {
+    "@fastify/rate-limit": "^11.3.0",
+    "fastify": "5.12.8",
+    "pg": "8.23.1",
+    "pino": "10.4.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/pg": "8.23.1",
+    "tsx": "^4.20.0",
+    "typescript": "^5.7.0"
+  }
+}

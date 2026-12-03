@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0
+# Each relayer ORGANISATION runs this on ITS OWN machine with ITS OWN key (never on the MedSeal host).
+name: medseal-relayer
+services:
+  relayer:
+    build: { context: .., dockerfile: infra/Dockerfile.node, args: { APP: services/relayer } }
+    command: ["npx", "tsx", "src/relayer.ts"]
+    env_file: ../.env.relayer          # RELAYER_SK, API_URL, MIDNIGHT_INDEXER_WS_URL, MIDNIGHT_CONTRACT_ADDRESS, MIDNIGHT_DEPLOY_HEIGHT
+    restart: unless-stopped

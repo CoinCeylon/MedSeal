@@ -1,0 +1,22 @@
+{
+  "name": "@medseal/contracts-midnight",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": { "node": ">=22.0.0" },
+  "scripts": {
+    "compile": "compact compile src/reports.compact managed/reports",
+    "compile:fast": "compact compile --skip-zk src/reports.compact managed/reports",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit -p ."
+  },
+  "dependencies": {
+    "@midnight-ntwrk/midnight-js-protocol": "5.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0",
+    "vitest": "^5.0.4"
+  }
+}

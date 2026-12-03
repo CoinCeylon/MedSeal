@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0
+// Demo registry role names for scripts/initial-registry.json.
+// Role names and fictional org ids only. No mnemonics, vkhs, addresses, or project ids.
+// Not an input to deploy-cardano.ts.
+Governor
+Governor
+Governor
+Importer XX-DEMO-MSD
+Manufacturer XX-DEMO-PHARMA-0001
+Manufacturer XX-DEMO-PHARMA-0002
+Regulator XX-DEMO-NMRA
+Regulator XX-DEMO-NMRA
+Customs XX-DEMO-CUSTOMS
+Lab XX-DEMO-LAB-0001
+Lab XX-DEMO-LAB-0002

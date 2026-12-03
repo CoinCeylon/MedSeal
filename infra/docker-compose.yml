@@ -1,0 +1,114 @@
+# SPDX-License-Identifier: Apache-2.0
+# MedSeal LK - single-host deployment (demo / pilot). TESTNETS ONLY (Cardano Preprod + Midnight Preprod).
+# Usage (from the repo root):  cp .env.example .env ; cp .env.issuer.example .env.issuer  (fill in both)
+#   docker compose --env-file .env --env-file .env.issuer -f infra/docker-compose.yml up -d --build
+name: medseal
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: medseal
+      POSTGRES_USER: medseal
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in .env}
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck: { test: ["CMD-SHELL", "pg_isready -U medseal -d medseal"], interval: 5s, retries: 20 }
+    restart: unless-stopped
+
+  migrate:
+    image: amacneil/dbmate:2.38.2
+    command: ["--wait", "--no-dump-schema", "--migrations-dir", "/db/migrations", "up"]
+    environment: { DATABASE_URL: "postgres://medseal:${POSTGRES_PASSWORD}@db:5432/medseal?sslmode=disable" }
+    volumes: ["../services/api/db:/db:ro"]
+    depends_on: { db: { condition: service_healthy } }
+
+  # Least privilege (migration 3 creates the roles NOLOGIN): give each service its own login + password.
+  db-roles:
+    image: postgres:17
+    command: ["psql", "-v", "ON_ERROR_STOP=1", "-v", "pw_indexer=${DB_PW_INDEXER:?}", "-v", "pw_api=${DB_PW_API:?}",
+              "-v", "pw_ai=${DB_PW_AI:?}", "-v", "pw_ro=${DB_PW_READONLY:?}", "-f", "/infra/db-roles.sql"]
+    environment: { PGHOST: db, PGUSER: medseal, PGDATABASE: medseal, PGPASSWORD: "${POSTGRES_PASSWORD}" }
+    volumes: ["./db-roles.sql:/infra/db-roles.sql:ro"]
+    depends_on: { migrate: { condition: service_completed_successfully } }
+
+  api:
+    build: { context: .., dockerfile: infra/Dockerfile.node, args: { APP: services/api } }
+    command: ["npx", "tsx", "src/server.ts"]
+    env_file: ../.env
+    # medseal_api cannot write chain-mirror tables (batches, entries, signers, registry, midnight_*)
+    environment: { DATABASE_URL: "postgres://medseal_api:${DB_PW_API}@db:5432/medseal", IPFS_API_URL: "http://ipfs:5001", AI_URL: "http://ai:8000" }
+    depends_on: { db-roles: { condition: service_completed_successfully } }
+    restart: unless-stopped
+
+  worker:
+    build: { context: .., dockerfile: infra/Dockerfile.node, args: { APP: services/api } }
+    command: ["npx", "tsx", "src/workers/run.ts"]
+    env_file: ../.env
+    # the indexer is the ONLY writer of chain-mirror tables; it also runs reconciliation and anchoring
+    environment: { DATABASE_URL: "postgres://medseal_indexer:${DB_PW_INDEXER}@db:5432/medseal", AI_URL: "http://ai:8000" }
+    depends_on: { db-roles: { condition: service_completed_successfully } }
+    restart: unless-stopped
+
+  ai:
+    build: { context: ../services/ai, dockerfile: ../../infra/Dockerfile.ai }
+    environment:
+      AI_DATABASE_URL: "postgresql://medseal_ai:${DB_PW_AI}@db:5432/medseal"   # SELECT + ai_* writes only
+      AI_MODEL_PATH: /data/risk-model.joblib
+    volumes: [aidata:/data]
+    depends_on: { db-roles: { condition: service_completed_successfully } }
+    restart: unless-stopped
+
+  # Offline snapshots are built and signed HERE, from the chain only. No DATABASE_URL on purpose.
+  # In a pilot this runs on a different host (or the NMRA's) with the key in an HSM.
+  snapshot-signer:
+    build: { context: .., dockerfile: infra/Dockerfile.node, args: { APP: services/snapshot-signer } }
+    command: ["npx", "tsx", "src/main.ts"]
+    # Its own env file: the signer key is NEVER in ../.env, which the api and worker containers load.
+    env_file: ../.env.signer
+    environment:
+      SIGNER_MODE: publish
+      API_URL: "http://api:8080/v1"
+    depends_on: [api]
+    restart: unless-stopped
+
+  ipfs:
+    image: ipfs/kubo:v0.43.2
+    volumes: [ipfsdata:/data/ipfs]
+    restart: unless-stopped        # RPC port 5001 is NOT published; only the api container can reach it
+
+  # ---- credential issuer: separate DB, NOT routed by Caddy to the public internet in production ----
+  issuer-db:
+    image: postgres:17
+    environment: { POSTGRES_DB: issuer, POSTGRES_USER: issuer, POSTGRES_PASSWORD: "${ISSUER_DB_PASSWORD:?set in .env}" }
+    volumes: [issuerdata:/var/lib/postgresql/data]
+    healthcheck: { test: ["CMD-SHELL", "pg_isready -U issuer -d issuer"], interval: 5s, retries: 20 }
+    restart: unless-stopped
+  issuer-migrate:
+    image: amacneil/dbmate:2.38.2
+    command: ["--wait", "--no-dump-schema", "--migrations-dir", "/db/migrations", "up"]
+    environment: { DATABASE_URL: "postgres://issuer:${ISSUER_DB_PASSWORD}@issuer-db:5432/issuer?sslmode=disable" }
+    volumes: ["../services/issuer/db:/db:ro"]
+    depends_on: { issuer-db: { condition: service_healthy } }
+  issuer:
+    build: { context: .., dockerfile: infra/Dockerfile.node, args: { APP: services/issuer } }
+    command: ["npx", "tsx", "src/server.ts"]
+    env_file: ../.env.issuer
+    environment: { ISSUER_DATABASE_URL: "postgres://issuer:${ISSUER_DB_PASSWORD}@issuer-db:5432/issuer", PROOF_SERVER_URL: "http://proof-server:6300" }
+    depends_on: { issuer-migrate: { condition: service_completed_successfully } }
+    restart: unless-stopped
+
+  proof-server:                     # used by the issuer only; clinicians run their OWN local proof server (Lace requirement)
+    image: midnightntwrk/proof-server:9.0.2
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2.11
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ../apps/web/dist:/srv/web:ro            # `npm run build` in apps/web first
+      - caddydata:/data
+    environment: { MEDSEAL_DOMAIN: "${MEDSEAL_DOMAIN:-localhost}" }
+    depends_on: [api]
+    restart: unless-stopped
+
+volumes: { pgdata: {}, aidata: {}, ipfsdata: {}, issuerdata: {}, caddydata: {} }
